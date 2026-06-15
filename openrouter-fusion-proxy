@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import json
+import os
+import sys
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+}
+
+DEFAULT_FUSION_MODELS = (
+    "moonshotai/kimi-k2.7-code",
+    "qwen/qwen3.7-max",
+    "minimax/minimax-m3",
+)
+
+
+@dataclass(frozen=True)
+class ProxyConfig:
+    openrouter_api_key: str
+    openrouter_base_url: str
+    proxy_host: str
+    proxy_port: int
+    model_alias: str
+    outer_model: str
+    analysis_models: tuple[str, ...]
+    judge_model: str | None
+    require_fusion: bool
+    allow_client_tools: bool
+    dry_run: bool
+    site_url: str | None
+    app_name: str | None
+    fusion_max_tool_calls: int | None
+    fusion_max_completion_tokens: int | None
+    fusion_temperature: float | None
+    fusion_reasoning_effort: str | None
+    fusion_reasoning_max_tokens: int | None
+
+    @classmethod
+    def from_env(cls) -> "ProxyConfig":
+        openrouter_api_key = required_env("OPENROUTER_API_KEY")
+        outer_model = optional_env("FUSION_OUTER_MODEL") or DEFAULT_FUSION_MODELS[0]
+        analysis_models = tuple(parse_csv(optional_env("FUSION_ANALYSIS_MODELS") or ",".join(DEFAULT_FUSION_MODELS)))
+        if not 1 <= len(analysis_models) <= 8:
+            raise SystemExit("FUSION_ANALYSIS_MODELS must contain 1-8 models")
+        judge_model = optional_env("FUSION_JUDGE_MODEL")
+
+        return cls(
+            openrouter_api_key=openrouter_api_key,
+            openrouter_base_url=(optional_env("OPENROUTER_BASE_URL") or "https://openrouter.ai/api/v1").rstrip("/"),
+            proxy_host=optional_env("PROXY_HOST") or "127.0.0.1",
+            proxy_port=parse_int_env("PROXY_PORT", 8080),
+            model_alias=optional_env("PROXY_MODEL_ALIAS") or "openrouter/fusion",
+            outer_model=outer_model,
+            analysis_models=analysis_models,
+            judge_model=judge_model,
+            require_fusion=parse_bool_env("PROXY_REQUIRE_FUSION", True),
+            allow_client_tools=parse_bool_env("PROXY_ALLOW_CLIENT_TOOLS", False),
+            dry_run=parse_bool_env("PROXY_DRY_RUN", False),
+            site_url=optional_env("OPENROUTER_SITE_URL"),
+            app_name=optional_env("OPENROUTER_APP_NAME"),
+            fusion_max_tool_calls=parse_optional_int_env("FUSION_MAX_TOOL_CALLS"),
+            fusion_max_completion_tokens=parse_optional_int_env("FUSION_MAX_COMPLETION_TOKENS"),
+            fusion_temperature=parse_optional_float_env("FUSION_TEMPERATURE"),
+            fusion_reasoning_effort=optional_env("FUSION_REASONING_EFFORT"),
+            fusion_reasoning_max_tokens=parse_optional_int_env("FUSION_REASONING_MAX_TOKENS"),
+        )
+
+
+
+def required_env(name: str) -> str:
+    value = optional_env(name)
+    if not value:
+        raise SystemExit(f"Missing required environment variable: {name}")
+    return value
+
+
+def optional_env(name: str) -> str | None:
+    value = os.getenv(name)
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped or None
+
+
+def parse_csv(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def parse_bool_env(name: str, default: bool) -> bool:
+    value = optional_env(name)
+    if value is None:
+        return default
+    lowered = value.lower()
+    if lowered in {"1", "true", "yes", "on"}:
+        return True
+    if lowered in {"0", "false", "no", "off"}:
+        return False
+    raise SystemExit(f"{name} must be one of: true,false,1,0,yes,no,on,off")
+
+
+def parse_int_env(name: str, default: int) -> int:
+    value = optional_env(name)
+    if value is None:
+        return default
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be an integer") from exc
+
+
+def parse_optional_int_env(name: str) -> int | None:
+    value = optional_env(name)
+    if value is None:
+        return None
+    try:
+        return int(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be an integer") from exc
+
+
+def parse_optional_float_env(name: str) -> float | None:
+    value = optional_env(name)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except ValueError as exc:
+        raise SystemExit(f"{name} must be a number") from exc
+
+
+def build_reasoning(config: ProxyConfig) -> dict[str, Any] | None:
+    reasoning: dict[str, Any] = {}
+    if config.fusion_reasoning_effort is not None:
+        reasoning["effort"] = config.fusion_reasoning_effort
+    if config.fusion_reasoning_max_tokens is not None:
+        reasoning["max_tokens"] = config.fusion_reasoning_max_tokens
+    return reasoning or None
+
+
+def build_fusion_tool(config: ProxyConfig) -> dict[str, Any]:
+    parameters: dict[str, Any] = {
+        "analysis_models": list(config.analysis_models),
+    }
+    if config.judge_model is not None:
+        parameters["model"] = config.judge_model
+    if config.fusion_max_tool_calls is not None:
+        parameters["max_tool_calls"] = config.fusion_max_tool_calls
+    if config.fusion_max_completion_tokens is not None:
+        parameters["max_completion_tokens"] = config.fusion_max_completion_tokens
+    reasoning = build_reasoning(config)
+    if reasoning is not None:
+        parameters["reasoning"] = reasoning
+    if config.fusion_temperature is not None:
+        parameters["temperature"] = config.fusion_temperature
+    return {"type": "openrouter:fusion", "parameters": parameters}
+
+
+def build_openrouter_payload(config: ProxyConfig, payload: dict[str, Any]) -> dict[str, Any]:
+    incoming_model = payload.get("model")
+    if incoming_model not in {None, config.model_alias, config.outer_model}:
+        raise ValueError(
+            f"Unsupported model '{incoming_model}'. Use '{config.model_alias}' or '{config.outer_model}'."
+        )
+    if payload.get("tools") and not config.allow_client_tools:
+        raise ValueError("Client-supplied tools are disabled because they can bypass required fusion routing")
+
+    forwarded: dict[str, Any] = {"model": config.outer_model, "messages": payload.get("messages")}
+    passthrough_keys = {
+        "frequency_penalty",
+        "logit_bias",
+        "max_tokens",
+        "metadata",
+        "modalities",
+        "n",
+        "parallel_tool_calls",
+        "presence_penalty",
+        "reasoning",
+        "response_format",
+        "seed",
+        "service_tier",
+        "stop",
+        "store",
+        "stream",
+        "stream_options",
+        "temperature",
+        "top_p",
+        "user",
+    }
+    for key in passthrough_keys:
+        if key in payload:
+            forwarded[key] = payload[key]
+
+    incoming_provider = payload.get("provider")
+    if incoming_provider is None:
+        forwarded["provider"] = {}
+    elif isinstance(incoming_provider, dict):
+        forwarded["provider"] = dict(incoming_provider)
+    else:
+        raise ValueError("provider must be an object")
+
+    forwarded_tools = []
+    if config.allow_client_tools and payload.get("tools"):
+        forwarded_tools.extend(payload["tools"])
+    forwarded_tools.append(build_fusion_tool(config))
+    forwarded["tools"] = forwarded_tools
+
+    if config.require_fusion:
+        forwarded["tool_choice"] = "required"
+    elif "tool_choice" in payload:
+        forwarded["tool_choice"] = payload["tool_choice"]
+
+    return forwarded
+
+
+
+
+
+class FusionProxyHandler(BaseHTTPRequestHandler):
+    server_version = "OpenRouterFusionProxy/1.0"
+    protocol_version = "HTTP/1.1"
+
+    @property
+    def config(self) -> ProxyConfig:
+        return self.server.config  # type: ignore[attr-defined]
+
+    def do_GET(self) -> None:
+        if self.path == "/healthz":
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "alias": self.config.model_alias,
+                    "outer_model": self.config.outer_model,
+                    "analysis_models": list(self.config.analysis_models),
+                    "judge_model": self.config.judge_model or self.config.outer_model,
+                    "require_fusion": self.config.require_fusion,
+                    "allow_client_tools": self.config.allow_client_tools,
+                    "dry_run": self.config.dry_run,
+                },
+            )
+            return
+
+        if self.path == "/v1/models":
+            self._send_json(
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": self.config.model_alias,
+                            "object": "model",
+                            "owned_by": "local-proxy",
+                        },
+                        {
+                            "id": self.config.outer_model,
+                            "object": "model",
+                            "owned_by": "openrouter",
+                        },
+                    ],
+                },
+            )
+            return
+
+        self._send_json(404, {"error": {"message": "Not found", "type": "not_found"}})
+
+    def do_POST(self) -> None:
+        if self.path != "/v1/chat/completions":
+            self._send_json(404, {"error": {"message": "Not found", "type": "not_found"}})
+            return
+
+        try:
+            payload = self._read_json()
+            transformed = build_openrouter_payload(self.config, payload)
+        except ValueError as exc:
+            self._send_json(400, {"error": {"message": str(exc), "type": "invalid_request_error"}})
+            return
+        except json.JSONDecodeError as exc:
+            self._send_json(400, {"error": {"message": f"Invalid JSON: {exc}", "type": "invalid_json"}})
+            return
+
+        if self.config.dry_run:
+            preview = {
+                "target_url": f"{self.config.openrouter_base_url}/chat/completions",
+                "headers": self._openrouter_headers(include_auth=False),
+                "payload": transformed,
+            }
+            self._send_json(200, preview)
+            return
+
+        self._proxy_to_openrouter(transformed)
+
+
+    def _read_json(self) -> dict[str, Any]:
+        content_length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(content_length)
+        parsed = json.loads(body)
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON request body must be an object")
+        if "messages" not in parsed or not isinstance(parsed["messages"], list):
+            raise ValueError("Request must include a messages array")
+        return parsed
+
+    def _openrouter_headers(self, *, include_auth: bool) -> dict[str, str]:
+        headers = {"Content-Type": "application/json"}
+        if include_auth:
+            headers["Authorization"] = f"Bearer {self.config.openrouter_api_key}"
+        if self.config.site_url:
+            headers["HTTP-Referer"] = self.config.site_url
+        if self.config.app_name:
+            headers["X-Title"] = self.config.app_name
+        return headers
+
+    def _perform_openrouter_request(self, payload: dict[str, Any]) -> Any:
+        request = Request(
+            url=f"{self.config.openrouter_base_url}/chat/completions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=self._openrouter_headers(include_auth=True),
+            method="POST",
+        )
+        return urlopen(request, timeout=600)
+
+    def _proxy_to_openrouter(self, payload: dict[str, Any]) -> None:
+        try:
+            with self._perform_openrouter_request(payload) as response:
+                self._relay_response(response.status, response.headers, response, bool(payload.get("stream")))
+        except HTTPError as exc:
+            self._relay_error_response(exc.code, exc.headers, exc.read())
+        except URLError as exc:
+            self._send_json(502, {"error": {"message": f"Upstream connection failed: {exc}", "type": "upstream_error"}})
+
+    def _relay_response(self, status: int, headers: Any, response: Any, stream: bool) -> None:
+        self.send_response(status)
+        for key, value in headers.items():
+            if key.lower() in HOP_BY_HOP_HEADERS:
+                continue
+            self.send_header(key, value)
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+        if stream:
+            while True:
+                chunk = response.read(8192)
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                self.wfile.flush()
+            return
+
+        body = response.read()
+        self.wfile.write(body)
+
+    def _relay_error_response(self, status: int, headers: Any, body: bytes) -> None:
+        self.send_response(status)
+        content_type = headers.get("Content-Type", "application/json")
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: Any) -> None:
+        sys.stderr.write(f"[{self.log_date_time_string()}] {self.address_string()} {format % args}\n")
+
+
+class FusionProxyServer(ThreadingHTTPServer):
+    def __init__(self, server_address: tuple[str, int], handler_class: type[BaseHTTPRequestHandler], config: ProxyConfig):
+        super().__init__(server_address, handler_class)
+        self.config = config
+
+
+def main() -> int:
+    config = ProxyConfig.from_env()
+    server = FusionProxyServer((config.proxy_host, config.proxy_port), FusionProxyHandler, config)
+    print(
+        json.dumps(
+            {
+                "listening": f"http://{config.proxy_host}:{config.proxy_port}",
+                "alias": config.model_alias,
+                "outer_model": config.outer_model,
+                "analysis_models": list(config.analysis_models),
+                "judge_model": config.judge_model or config.outer_model,
+                "dry_run": config.dry_run,
+            },
+            separators=(",", ":"),
+        )
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
